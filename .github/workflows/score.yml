@@ -1,0 +1,35 @@
+name: Score
+
+on:
+  push:
+    branches: [score]
+
+# Drafts can be read only with this.
+permissions:
+  contents: write
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  score:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - shell: bash
+        run: |
+          gh release download checks -p score.tgz -p SHA256SUMS
+          gh release download ai-1.0.0 -p '*.gguf'
+          sha256sum -c --ignore-missing SHA256SUMS
+          tar -xzf score.tgz
+      # This computer has four processors. Everything started from here is held to two of them, as on the smallest computer the app is for.
+      - shell: pwsh
+        run: |
+          (Get-Process -Id $PID).ProcessorAffinity = 3
+          node score.cjs runtime/llama-server.exe coolantstream-ai-1.0.0.gguf coolantstream-ai-1.0.0 --set held --every 2 --say --held-to 2 --out score-windows.json *> score-windows.log
+          $bad = $LASTEXITCODE
+          gh release upload checks score-windows.log --clobber
+          if ($bad) { throw "The scorer stopped." }
+          gh release upload checks score-windows.json --clobber
+          node -p "const r=require('./score-windows.json'); r.computer + ': ' + r.questions + ' questions, median ' + r.speed.medianFirstMs + ' ms, ' + r.speed.memoryMb + ' MB'"
