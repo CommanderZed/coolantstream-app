@@ -1,0 +1,143 @@
+name: Installer checks
+
+on:
+  push:
+    branches: [checks, windows, arm, intel]
+
+# Drafts can be read only with this.
+permissions:
+  contents: write
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  check:
+    if: github.ref_name == 'checks' || github.ref_name == 'windows'
+    strategy:
+      fail-fast: false
+      matrix: { part: [app, assistant] }
+    name: Windows, ${{ matrix.part }}
+    runs-on: windows-2025
+    timeout-minutes: 120
+    steps:
+      - name: Fetch the installer and the checks, and compare them with their checksums
+        shell: bash
+        run: |
+          gh release download checks -p CoolantStream-Windows.exe -p checks.tgz -p SHA256SUMS
+          sha256sum -c --ignore-missing SHA256SUMS
+          tar -xzf checks.tgz
+          npm install --no-save --no-audit --no-fund "playwright@$(cat playwright-version)" > /dev/null
+      - name: Install it the way a customer does, with no administrator prompt
+        shell: pwsh
+        run: |
+          $setup = "CoolantStream-Windows.exe"
+          "Signature: $((Get-AuthenticodeSignature $setup).Status)"
+          Start-Process -FilePath $setup -ArgumentList '/S' -Wait
+          $app = "$env:LOCALAPPDATA\Programs\CoolantStream\CoolantStream.exe"
+          if (!(Test-Path $app)) { Get-ChildItem "$env:LOCALAPPDATA\Programs" -Recurse -Depth 2; throw "not installed" }
+          if (!(Get-ChildItem "$env:APPDATA\Microsoft\Windows\Start Menu\Programs" -Recurse -Filter CoolantStream.lnk)) { throw "no Start menu entry" }
+          $v = (Get-Item $app).VersionInfo; "$($v.ProductName) $($v.ProductVersion)"
+          Add-Type -AssemblyName System.Drawing
+          $i = [System.Drawing.Icon]::ExtractAssociatedIcon($app).ToBitmap(); New-Item -ItemType Directory -Force apps/desktop/e2e/shots | Out-Null; $i.Save("$PWD\apps\desktop\e2e\shots\icon.png")
+          $c = Get-CimInstance Win32_ComputerSystem; "$($c.NumberOfLogicalProcessors) processors, $([math]::Round($c.TotalPhysicalMemory / 1GB)) GB"
+          "APP=$app" >> $env:GITHUB_ENV
+          [System.Environment]::OSVersion.VersionString
+      - name: From first launch to a signed report
+        if: matrix.part == 'app'
+        run: node apps/desktop/e2e/run.mjs
+        env: { CS_TEST_LICENSE: '${{ secrets.CS_TEST_LICENSE }}' }
+      - name: Alerts
+        if: matrix.part == 'app' && !cancelled() && env.APP
+        run: node apps/desktop/e2e/alerts.mjs
+      - name: The ASHRAE reference
+        if: matrix.part == 'app' && !cancelled() && env.APP
+        run: node apps/desktop/e2e/ashrae.mjs
+      - name: Documentation
+        if: matrix.part == 'app' && !cancelled() && env.APP
+        run: node apps/desktop/e2e/help.mjs
+      - name: Names
+        if: matrix.part == 'app' && !cancelled() && env.APP
+        run: node apps/desktop/e2e/names.mjs
+      # Held to two of the four processors, as on the smallest computer the app is for.
+      - name: The assistant
+        if: matrix.part == 'assistant'
+        shell: pwsh
+        run: |
+          (Get-Process -Id $PID).ProcessorAffinity = 3
+          node apps/desktop/e2e/ai.mjs
+          if ($LASTEXITCODE) { exit 1 }
+      - name: The assistant and the documentation with the network cut for both programs
+        if: matrix.part == 'assistant' && !cancelled() && env.APP
+        shell: pwsh
+        run: |
+          foreach ($p in @($env:APP, "$(Split-Path $env:APP)\resources\ai\runtime\llama-server.exe")) { if (!(Test-Path $p)) { throw "no $p" }; New-NetFirewallRule -DisplayName "cut $p" -Direction Outbound -Program $p -Action Block | Out-Null }
+          (Get-Process -Id $PID).ProcessorAffinity = 3
+          $env:OFFLINE = '1'; $env:SHOTS = 'apps/desktop/e2e/shots/offline'
+          node apps/desktop/e2e/ai.mjs
+          if ($LASTEXITCODE) { exit 1 }
+          node apps/desktop/e2e/help.mjs
+          if ($LASTEXITCODE) { exit 1 }
+      - name: Uninstall, and check that the halls folder stays
+        shell: pwsh
+        run: |
+          Start-Process -FilePath "$env:LOCALAPPDATA\Programs\CoolantStream\Uninstall CoolantStream.exe" -ArgumentList '/S' -Wait
+          for ($i = 0; $i -lt 30 -and (Test-Path $env:APP); $i++) { Start-Sleep 1 }
+          if (Test-Path $env:APP) { throw "still installed" }
+          if (!(Test-Path "$HOME\CoolantStream\README.txt")) { throw "the halls folder was removed" }
+          "Uninstalled. The halls folder is still there."
+      - name: Keep the pictures with the draft
+        if: always()
+        shell: bash
+        run: tar -czf "shots-windows-${{ matrix.part }}.tgz" apps/desktop/e2e/shots && gh release upload checks "shots-windows-${{ matrix.part }}.tgz" --clobber
+
+  mac:
+    if: github.ref_name != 'windows'
+    strategy:
+      fail-fast: false
+      matrix: { include: "${{ fromJSON(github.ref_name == 'arm' && '[{\"os\":\"macos-15\",\"arch\":\"arm64\"}]' || github.ref_name == 'intel' && '[{\"os\":\"macos-15-intel\",\"arch\":\"x64\"}]' || '[{\"os\":\"macos-15\",\"arch\":\"arm64\"},{\"os\":\"macos-15-intel\",\"arch\":\"x64\"}]') }}" }
+    name: Mac, ${{ matrix.arch }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    env: { APP: /Applications/CoolantStream.app/Contents/MacOS/CoolantStream }
+    steps:
+      - name: Fetch the installer and the checks, and compare them with their checksums
+        run: |
+          gh release download checks -p "CoolantStream-Mac-${{ matrix.arch }}.dmg" -p checks.tgz -p SHA256SUMS
+          shasum -a 256 -c --ignore-missing SHA256SUMS
+          tar -xzf checks.tgz
+          npm install --no-save --no-audit --no-fund "playwright@$(cat playwright-version)" > /dev/null
+      - name: Install it the way a customer does
+        run: |
+          volume=$(hdiutil attach -nobrowse -readonly "CoolantStream-Mac-${{ matrix.arch }}.dmg" | tail -1 | cut -f3-)
+          cp -R "$volume/CoolantStream.app" /Applications/
+          hdiutil detach "$volume"
+          codesign --verify --deep --strict /Applications/CoolantStream.app
+          spctl --assess --verbose /Applications/CoolantStream.app || echo "macOS would warn: this app has no Apple certificate"
+          sw_vers; sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+      - name: From first launch to a signed report
+        run: node apps/desktop/e2e/run.mjs
+        env: { CS_TEST_LICENSE: '${{ secrets.CS_TEST_LICENSE }}' }
+      - name: Alerts
+        if: ${{ !cancelled() }}
+        run: node apps/desktop/e2e/alerts.mjs
+      - name: The ASHRAE reference
+        if: ${{ !cancelled() }}
+        run: node apps/desktop/e2e/ashrae.mjs
+      - name: Documentation
+        if: ${{ !cancelled() }}
+        run: node apps/desktop/e2e/help.mjs
+      - name: Names
+        if: ${{ !cancelled() }}
+        run: node apps/desktop/e2e/names.mjs
+      - name: The assistant
+        if: ${{ !cancelled() }}
+        run: node apps/desktop/e2e/ai.mjs
+      - name: The assistant with the network cut
+        if: ${{ !cancelled() }}
+        run: INSTALLED="$APP" APP="$PWD/apps/desktop/e2e/offline-mac.sh" OFFLINE=1 SHOTS=apps/desktop/e2e/shots/offline node apps/desktop/e2e/ai.mjs
+      - name: Keep the pictures with the draft
+        if: always()
+        run: tar -czf "shots-mac-${{ matrix.arch }}.tgz" apps/desktop/e2e/shots && gh release upload checks "shots-mac-${{ matrix.arch }}.tgz" --clobber
+
